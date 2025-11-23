@@ -1,0 +1,27 @@
+---
+# --------------- VERIFICACIÓN ESTADO SERVICIO NTP SERVIDORES AIX - LINUX PRODUCCIÓN ---------------
+- name: Verificar estado servicio NTP Servidores AIX/Linux Producción
+  hosts: all
+  gather_facts: false
+  ignore_unreachable: true
+  become: true
+  vars:
+    resultados: ""
+    playbook_id: "AIX/Linux Producción"
+  vars_files:
+    - vars/email.yml
+
+  tasks:
+  pre_tasks:
+    - name: Log start of playbook execution
+      ansible.builtin.include_role:
+        name: pichincha.sre.pre_task
+
+# --------------- AIX  ---------------
+
+  #  - name: Ejecutar validación AIX remedy
+  #    ansible.builtin.include_tasks: tasks/test_offset_aix.yml
+
+# --------------- Linux ---------------
+
+    - name: Ejecutar validación inicial de offset

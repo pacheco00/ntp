@@ -1,0 +1,80 @@
+---
+- name: Check NTP Service Status
+  hosts: all
+  connection: local
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Gather service facts
+      ansible.builtin.service_facts:
+
+    - name: Start chronyd if not active
+      ansible.builtin.service:
+        name: chronyd
+        state: started
+      when: >-
+        ansible_facts.services['chronyd.service'].state
+        | default('inactive') != 'running'
+      register: chronyd_started
+
+    - name: Refresh service facts after start
+      ansible.builtin.service_facts:
+      when: chronyd_started is changed
+
+    - name: Set NTP service info
+      ansible.builtin.set_fact:
+        ntp_service_name: "chronyd"
+        ntp_service_state: >-
+          {{ ansible_facts.services['chronyd.service'].state
+          | default('not_found') }}
+
+    - name: Get chronyc tracking output
+      ansible.builtin.command:
+        cmd: chronyc tracking
+      register: chronyc_output
+      changed_when: false
+      when: ntp_service_state == "running"
+
+    - name: Extract Last offset value
+      ansible.builtin.set_fact:
+        ntp_offset: >-
+          {{ chronyc_output.stdout
+          | regex_search('Last offset\s*:\s*([+-]?[0-9.eE+-]+)', '\1')
+          | first }}
+      when: chronyc_output.stdout is defined
+
+    - name: Convert offset to float with 3 decimals
+      ansible.builtin.set_fact:
+        ntp_offset_float: "{{ '%.3f' | format(ntp_offset | float) }}"
+        ntp_offset_abs: "{{ '%.3f' | format(ntp_offset | float | abs) }}"
+      when: ntp_offset is defined
+
+    - name: Classify offset status
+      ansible.builtin.set_fact:
+        ntp_status: >-
+          {% if ntp_offset_abs | float <= 0.1 %}
+          Excelente
+          {% elif ntp_offset_abs | float <= 1.0 %}
+          Aceptable
+          {% else %}
+          Problema
+          {% endif %}
+      when: ntp_offset_abs is defined
+
+    - name: Display offset result
+      ansible.builtin.debug:
+        msg:
+          - "========================================"
+          - "Last offset: {{ ntp_offset_float }} seconds"
+          - "Status: {{ ntp_status | trim }}"
+          - "========================================"
+      when: ntp_status is defined
+
+    - name: Restart chronyd if offset is a problem
+      ansible.builtin.service:
+        name: chronyd
+        state: restarted
+      when:
+        - ntp_offset_abs is defined
+        - ntp_offset_abs | float > 1.0

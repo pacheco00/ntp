@@ -1,0 +1,100 @@
+---
+- name: Check NTP Service Status
+  hosts: all
+  become: true
+  gather_facts: false
+
+ # vars:
+ #   mail_host: "smtp.gmail.com"
+ #   mail_port: 587
+ #   mail_to: "destinatario@gmail.com"
+ #   mail_from: "tu_cuenta@gmail.com"
+ #   mail_username: "tu_cuenta@gmail.com"
+ #   mail_password: "tu_app_password"
+ #   mail_subject: "NTP Status Report"
+
+  tasks:
+    - name: Check chronyd service status
+      ansible.builtin.systemd:
+        name: chronyd
+      register: chronyd_status
+      check_mode: true
+
+    - name: Start chronyd if not active
+      ansible.builtin.service:
+        name: chronyd
+        state: started
+      when: chronyd_status.status.ActiveState | default('inactive') != 'active'
+      register: chronyd_started
+
+    - name: Get chronyc tracking output
+      ansible.builtin.command:
+        cmd: chronyc tracking
+      register: chronyc_output
+      changed_when: false
+
+    - name: Extract Last offset value
+      ansible.builtin.set_fact:
+        ntp_offset: >-
+          {{ chronyc_output.stdout
+          | regex_search('Last offset\s*:\s*([+-]?[0-9.eE+-]+)', '\1')
+          | first }}
+      when: chronyc_output.stdout is defined
+
+    - name: Convert offset to float with 3 decimals
+      ansible.builtin.set_fact:
+        ntp_offset_float: "{{ '%.3f' | format(ntp_offset | float) }}"
+        ntp_offset_abs: "{{ '%.3f' | format(ntp_offset | float | abs) }}"
+      when: ntp_offset is defined
+
+    - name: Classify offset status
+      ansible.builtin.set_fact:
+        ntp_status: >-
+          {% if ntp_offset_abs | float <= 0.1 %}
+          Excelente
+          {% elif ntp_offset_abs | float <= 1.0 %}
+          Aceptable
+          {% else %}
+          Problema
+          {% endif %}
+      when: ntp_offset_abs is defined
+
+    - name: Restart chronyd if offset is a problem
+      ansible.builtin.service:
+        name: chronyd
+        state: restarted
+      when:
+        - ntp_offset_abs is defined
+        - ntp_offset_abs | float > 1.0
+      register: chronyd_restarted
+
+    - name: Display offset result
+      ansible.builtin.debug:
+        msg:
+          - "========================================"
+          - "Last offset: {{ ntp_offset_float }} seconds"
+          - "Status: {{ ntp_status | trim }}"
+          - "Service restarted: {{ 'YES' if chronyd_restarted is changed else 'NO' }}"
+          - "========================================"
+      when: ntp_status is defined
+
+   # - name: Send email with results
+   #   community.general.mail:
+   #     host: "{{ mail_host }}"
+   #     port: "{{ mail_port }}"
+   #     username: "{{ mail_username }}"
+   #     password: "{{ mail_password }}"
+   #     to: "{{ mail_to }}"
+   #     from: "{{ mail_from }}"
+   #     subject: "{{ mail_subject }}"
+   #     secure: starttls
+   #     body: |
+   #       NTP Status Report
+   #       ========================================
+   #       Host: {{ inventory_hostname }}
+   #       Last offset: {{ ntp_offset_float }} seconds
+   #       Status: {{ ntp_status | trim }}
+   #       Service restarted: {{ 'YES' if chronyd_restarted is changed else 'NO' }}
+   #       ========================================
+   #   when: ntp_status is defined
+   #   delegate_to: localhost

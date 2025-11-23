@@ -1,0 +1,133 @@
+# --------------- Linux Con Remediación ---------------
+- name: Linux Con Remediación
+  when: "'linuxremedy' in group_names"
+  block:
+    - name: Verificar estado de chronyd
+      ansible.builtin.systemd:
+        name: chronyd
+      register: chronyd_status
+      check_mode: true
+
+    - name: Iniciar chronyd si está inactivo
+      ansible.builtin.systemd:
+        name: chronyd
+        state: started
+      when: chronyd_status.status.ActiveState | default('inactive') != "active"
+
+    - name: Obtener offset desde chronyc tracking
+      ansible.builtin.command:
+        cmd: chronyc tracking
+      register: chronyc_output
+      when: chronyd_status.status.ActiveState | default('inactive') == "active"
+      changed_when: false
+
+    - name: Convertir offset a número
+      ansible.builtin.set_fact:
+        ntp_offset: >-
+          {% set match = chronyc_output.stdout | regex_search('Last offset\s*:\s*([+-]?\d+\.?\d*(?:e[+-]?\d+)?)', '\1') %}
+          {{ (match[0] if match else '0') | float }}
+      when: chronyc_output is defined and chronyc_output.stdout is defined
+
+    - name: Calcular valor absoluto del offset
+      ansible.builtin.set_fact:
+        ntp_offset_abs: "{{ ntp_offset | float | abs }}"
+      when: ntp_offset is defined
+
+    - name: Clasificar estado de sincronización
+      ansible.builtin.set_fact:
+        ntp_status: >-
+          {% set offset_abs = ntp_offset_abs | float %}
+          {% if offset_abs <= 0.1 %}
+          ✅ Excelente ✅
+          {% elif offset_abs <= 1 %}
+          ⚠️ Aceptable ⚠️
+          {% else %}
+          ❌ Problema ❌
+          {% endif %}
+      when: ntp_offset_abs is defined
+
+    - name: Mostrar estado de sincronización
+      ansible.builtin.debug:
+        msg: "Offset en {{ inventory_hostname }}: {{ ntp_offset }} segundos → Estado: {{ ntp_status | trim }}"
+      when: ntp_offset is defined
+
+    - name: Reiniciar chronyd si offset mayor a 1
+      ansible.builtin.systemd:
+        name: chronyd
+        state: restarted
+      when:
+        - ntp_offset_abs is defined
+        - ntp_offset_abs | float > 1
+
+    - name: Guardar resultados del host
+      ansible.builtin.set_fact:
+        resultados: |
+          === {{ inventory_hostname }} ===
+          Offset: {{ ntp_offset | default('N/A') }} segundos - Estado: {{ ntp_status | default('Sin datos') | trim }}
+
+  rescue:
+    - name: Guardar mensaje de error si el host no es alcanzable
+      ansible.builtin.set_fact:
+        resultados: |
+          === {{ inventory_hostname }} ===
+          Estado: ❌ Servidor no alcanzado ❌
+
+# --------------- Linux Sin Remediación ---------------
+- name: Linux Sin Remediación
+  when: "'linuxnoremedy' in group_names"
+  block:
+    - name: Verificar estado de chronyd
+      ansible.builtin.systemd:
+        name: chronyd
+      register: chronyd_status
+      check_mode: true
+
+    - name: Obtener offset desde chronyc tracking
+      ansible.builtin.command:
+        cmd: chronyc tracking
+      register: chronyc_output
+      when: chronyd_status.status.ActiveState | default('inactive') == "active"
+      changed_when: false
+
+    - name: Convertir offset a número
+      ansible.builtin.set_fact:
+        ntp_offset: >-
+          {% set match = chronyc_output.stdout | regex_search('Last offset\s*:\s*([+-]?\d+\.?\d*(?:e[+-]?\d+)?)', '\1') %}
+          {{ (match[0] if match else '0') | float }}
+      when: chronyc_output is defined and chronyc_output.stdout is defined
+
+    - name: Calcular valor absoluto del offset
+      ansible.builtin.set_fact:
+        ntp_offset_abs: "{{ ntp_offset | float | abs }}"
+      when: ntp_offset is defined
+
+    - name: Clasificar estado de sincronización
+      ansible.builtin.set_fact:
+        ntp_status: >-
+          {% set offset_abs = ntp_offset_abs | float %}
+          {% if offset_abs <= 0.1 %}
+          ✅ Excelente ✅
+          {% elif offset_abs <= 1 %}
+          ⚠️ Aceptable ⚠️
+          {% else %}
+          ❌ Problema ❌
+          {% endif %}
+      when: ntp_offset_abs is defined
+
+    - name: Mostrar estado de sincronización
+      ansible.builtin.debug:
+        msg: "Offset en {{ inventory_hostname }}: {{ ntp_offset }} segundos → Estado: {{ ntp_status | trim }}"
+      when: ntp_offset is defined
+
+    - name: Guardar resultados del host
+      ansible.builtin.set_fact:
+        resultados: |
+          === {{ inventory_hostname }} ===
+          Offset: {{ ntp_offset | default('N/A') }} segundos - Estado: {{ ntp_status | default('Sin datos') | trim }}
+
+  rescue:
+    - name: Guardar mensaje de error si el host no es alcanzable
+      ansible.builtin.set_fact:
+        resultados: |
+          === {{ inventory_hostname }} ===
+          Estado: ❌ Servidor no alcanzado ❌

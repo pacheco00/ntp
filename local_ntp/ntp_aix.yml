@@ -1,0 +1,109 @@
+---
+- name: Check NTP Service Status - AIX
+  hosts: all
+  become: true
+
+  vars:
+    mail_host: "smtp.gmail.com"
+    mail_port: 587
+    mail_to: "destinatario@gmail.com"
+    mail_from: "tu_cuenta@gmail.com"
+    mail_username: "tu_cuenta@gmail.com"
+    mail_password: "tu_app_password"
+    mail_subject: "NTP Status Report - AIX"
+
+  tasks:
+    - name: Check xntpd service status
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          lssrc -s xntpd | grep -i active
+      register: xntpd_status
+      changed_when: false
+      failed_when: false
+
+    - name: Start xntpd if not active
+      ansible.builtin.command:
+        cmd: startsrc -s xntpd
+      when: xntpd_status.rc != 0
+      register: xntpd_started
+      changed_when: xntpd_started.rc == 0
+
+    - name: Wait for service stabilization
+      ansible.builtin.pause:
+        seconds: 5
+      when: xntpd_started is changed
+
+    - name: Get ntpq output
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          ntpq -p | grep '^\*' | awk '{print $9}'
+      register: ntpq_output
+      changed_when: false
+      failed_when: false
+
+    - name: Extract offset value
+      ansible.builtin.set_fact:
+        ntp_offset: "{{ ntpq_output.stdout | default('0') }}"
+      when: ntpq_output.stdout is defined and ntpq_output.stdout | length > 0
+
+    - name: Set default offset if not available
+      ansible.builtin.set_fact:
+        ntp_offset: "0"
+      when: ntp_offset is not defined
+
+    - name: Convert offset to float with 3 decimals
+      ansible.builtin.set_fact:
+        ntp_offset_float: "{{ '%.3f' | format(ntp_offset | float) }}"
+        ntp_offset_abs: "{{ '%.3f' | format(ntp_offset | float | abs) }}"
+
+    - name: Classify offset status
+      ansible.builtin.set_fact:
+        ntp_status: >-
+          {% if ntp_offset_abs | float <= 0.1 %}
+          Excelente
+          {% elif ntp_offset_abs | float <= 1.0 %}
+          Aceptable
+          {% else %}
+          Problema
+          {% endif %}
+
+    - name: Restart xntpd if offset is a problem
+      ansible.builtin.shell:
+        cmd: |
+          stopsrc -s xntpd
+          sleep 2
+          startsrc -s xntpd
+      when: ntp_offset_abs | float > 1.0
+      register: xntpd_restarted
+      changed_when: xntpd_restarted.rc == 0
+
+    - name: Display offset result
+      ansible.builtin.debug:
+        msg:
+          - "========================================"
+          - "Last offset: {{ ntp_offset_float }} seconds"
+          - "Status: {{ ntp_status | trim }}"
+          - "Service restarted: {{ 'YES' if xntpd_restarted is changed else 'NO' }}"
+          - "========================================"
+
+    - name: Send email with results
+      community.general.mail:
+        host: "{{ mail_host }}"
+        port: "{{ mail_port }}"
+        username: "{{ mail_username }}"
+        password: "{{ mail_password }}"
+        to: "{{ mail_to }}"
+        from: "{{ mail_from }}"
+        subject: "{{ mail_subject }}"
+        secure: starttls
+        body: |
+          NTP Status Report - AIX
+          ========================================
+          Host: {{ inventory_hostname }}
+          Last offset: {{ ntp_offset_float }} seconds
+          Status: {{ ntp_status | trim }}
+          Service restarted: {{ 'YES' if xntpd_restarted is changed else 'NO' }}
+          ========================================
+      delegate_to: localhost

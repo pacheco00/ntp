@@ -1,0 +1,209 @@
+---
+# --------------- Linux Con Remediación ---------------
+- name: Linux Con Remediación
+  when: "'all' in group_names"
+  block:
+    - name: Verificar estado de chronyd
+      ansible.builtin.systemd:
+        name: chronyd
+      register: chronyd_status
+      check_mode: true
+
+    - name: Iniciar chronyd si está inactivo
+      ansible.builtin.systemd:
+        name: chronyd
+        state: started
+      when: chronyd_status.status.ActiveState | default('inactive') != "active"
+
+    - name: Obtener offset desde chronyc tracking
+      ansible.builtin.command: chronyc tracking
+      register: chronyc_output
+      when: chronyd_status.status.ActiveState | default('inactive') == "active"
+      changed_when: false
+
+    - name: Debug - Mostrar salida raw de chronyc
+      ansible.builtin.debug:
+        msg: "Salida chronyc: {{ chronyc_output.stdout_lines | default([]) }}"
+      when: chronyc_output is defined and chronyc_output.stdout is defined
+
+    - name: Extraer línea de Last offset
+      ansible.builtin.set_fact:
+        offset_line: "{{ chronyc_output.stdout | regex_search('Last offset\\s*:\\s*([+-]?[0-9.eE+-]+)\\s*seconds', '\\1') }}"
+      when: chronyc_output is defined and chronyc_output.stdout is defined
+
+    - name: Debug - Mostrar línea extraída
+      ansible.builtin.debug:
+        msg: "Offset extraído (raw): {{ offset_line }}"
+      when: offset_line is defined
+
+    - name: Convertir offset a número con 2 decimales
+      ansible.builtin.set_fact:
+        ntp_offset: "{{ '%.2f' % (offset_line[0] | default('0') | float) }}"
+      when: offset_line is defined and offset_line | length > 0
+
+    - name: Establecer offset en 0 si no se pudo extraer
+      ansible.builtin.set_fact:
+        ntp_offset: "0.00"
+      when: ntp_offset is not defined or ntp_offset == ""
+
+    - name: Debug - Mostrar offset convertido
+      ansible.builtin.debug:
+        msg: "Offset numérico: {{ ntp_offset }} segundos"
+
+    - name: Calcular valor absoluto del offset
+      ansible.builtin.set_fact:
+        ntp_offset_abs: "{{ ntp_offset | float | abs }}"
+
+    - name: Clasificar estado de sincronización
+      ansible.builtin.set_fact:
+        ntp_status: >-
+          {% set offset_abs = ntp_offset_abs | float %}
+          {% if offset_abs <= 0.1 %}
+          ✅ Excelente ✅
+          {% elif offset_abs <= 1.0 %}
+          ⚠️ Aceptable ⚠️
+          {% else %}
+          ❌ Problema ❌
+          {% endif %}
+
+    - name: Determinar si requiere reinicio
+      ansible.builtin.set_fact:
+        requiere_reinicio: "{{ ntp_offset_abs | float > 1.0 }}"
+
+    - name: Mostrar estado de sincronización
+      ansible.builtin.debug:
+        msg:
+          - "═══════════════════════════════════════════"
+          - "Host: {{ inventory_hostname }}"
+          - "Offset: {{ ntp_offset }} segundos"
+          - "Offset absoluto: {{ ntp_offset_abs }} segundos"
+          - "Estado: {{ ntp_status | trim }}"
+          - "Requiere reinicio: {{ requiere_reinicio }}"
+          - "═══════════════════════════════════════════"
+
+    - name: Reiniciar chronyd si offset fuera de rango
+      ansible.builtin.systemd:
+        name: chronyd
+        state: restarted
+      when: requiere_reinicio | bool
+      register: restart_result
+
+    - name: Esperar estabilización después de reinicio
+      ansible.builtin.pause:
+        seconds: 5
+      when: restart_result is changed
+
+    - name: Obtener nuevo offset después de reinicio
+      ansible.builtin.command: chronyc tracking
+      register: chronyc_post_restart
+      changed_when: false
+      when: restart_result is changed
+
+    - name: Extraer nuevo offset post-reinicio
+      ansible.builtin.set_fact:
+        offset_post_line: "{{ chronyc_post_restart.stdout | regex_search('Last offset\\s*:\\s*([+-]?[0-9.eE+-]+)\\s*seconds', '\\1') }}"
+      when: restart_result is changed and chronyc_post_restart.stdout is defined
+
+    - name: Convertir nuevo offset
+      ansible.builtin.set_fact:
+        ntp_offset_nuevo: "{{ '%.2f' % (offset_post_line[0] | default('0') | float) }}"
+      when: offset_post_line is defined and offset_post_line | length > 0
+
+    - name: Mostrar resultado post-reinicio
+      ansible.builtin.debug:
+        msg:
+          - "🔄 Servicio reiniciado"
+          - "Offset anterior: {{ ntp_offset }} segundos"
+          - "Offset nuevo: {{ ntp_offset_nuevo | default('N/A') }} segundos"
+      when: restart_result is changed
+
+    - name: Guardar resultados del host
+      ansible.builtin.set_fact:
+        resultados: |
+          === {{ inventory_hostname }} ===
+          Offset: {{ ntp_offset }} segundos
+          Estado: {{ ntp_status | trim }}
+          {% if restart_result is changed %}
+          Acción: Servicio reiniciado
+          Nuevo offset: {{ ntp_offset_nuevo | default('N/A') }} segundos
+          {% endif %}
+
+  rescue:
+    - name: Guardar mensaje de error si el host no es alcanzable
+      ansible.builtin.set_fact:
+        resultados: |
+          === {{ inventory_hostname }} ===
+          Estado: ❌ Servidor no alcanzado ❌
+
+# --------------- Linux Sin Remediación ---------------
+- name: Linux Sin Remediación
+  when: "'linuxnoremedy' in group_names"
+  block:
+    - name: Verificar estado de chronyd
+      ansible.builtin.systemd:
+        name: chronyd
+      register: chronyd_status
+      check_mode: true
+
+    - name: Obtener offset desde chronyc tracking
+      ansible.builtin.command: chronyc tracking
+      register: chronyc_output
+      when: chronyd_status.status.ActiveState | default('inactive') == "active"
+      changed_when: false
+
+    - name: Extraer línea de Last offset
+      ansible.builtin.set_fact:
+        offset_line: "{{ chronyc_output.stdout | regex_search('Last offset\\s*:\\s*([+-]?[0-9.eE+-]+)\\s*seconds', '\\1') }}"
+      when: chronyc_output is defined and chronyc_output.stdout is defined
+
+    - name: Convertir offset a número con 2 decimales
+      ansible.builtin.set_fact:
+        ntp_offset: "{{ '%.2f' % (offset_line[0] | default('0') | float) }}"
+      when: offset_line is defined and offset_line | length > 0
+
+    - name: Establecer offset en 0 si no se pudo extraer
+      ansible.builtin.set_fact:
+        ntp_offset: "0.00"
+      when: ntp_offset is not defined or ntp_offset == ""
+
+    - name: Calcular valor absoluto del offset
+      ansible.builtin.set_fact:
+        ntp_offset_abs: "{{ ntp_offset | float | abs }}"
+
+    - name: Clasificar estado de sincronización
+      ansible.builtin.set_fact:
+        ntp_status: >-
+          {% set offset_abs = ntp_offset_abs | float %}
+          {% if offset_abs <= 0.1 %}
+          ✅ Excelente ✅
+          {% elif offset_abs <= 1.0 %}
+          ⚠️ Aceptable ⚠️
+          {% else %}
+          ❌ Problema ❌
+          {% endif %}
+
+    - name: Mostrar estado de sincronización
+      ansible.builtin.debug:
+        msg:
+          - "═══════════════════════════════════════════"
+          - "Host: {{ inventory_hostname }}"
+          - "Offset: {{ ntp_offset }} segundos"
+          - "Offset absoluto: {{ ntp_offset_abs }} segundos"
+          - "Estado: {{ ntp_status | trim }}"
+          - "Acción: Solo monitoreo (sin remediación)"
+          - "═══════════════════════════════════════════"
+
+    - name: Guardar resultados del host
+      ansible.builtin.set_fact:
+        resultados: |
+          === {{ inventory_hostname }} ===
+          Offset: {{ ntp_offset }} segundos
+          Estado: {{ ntp_status | trim }}
+          Nota: Grupo sin remediación automática
+
+  rescue:
+    - name: Guardar mensaje de error si el host no es alcanzable
+      ansible.builtin.set_fact:
+        resultados: |
+          === {{ inventory_hostname }} ===
+          Estado: ❌ Servidor no alcanzado ❌
