@@ -1,0 +1,182 @@
+# --------------- AIX Con Remediación ---------------
+- name: AIX Con Remediación
+  when: "'aixremedy' in group_names"
+  block:
+    - name: Verificar si xntpd está activo
+      ansible.builtin.shell: lssrc -s xntpd | grep active || echo inactive
+      register: ntpd_status
+      changed_when: false
+      failed_when: false
+
+    - name: Iniciar ntpd si está inactivo
+      ansible.builtin.command: startsrc -s xntpd
+      register: start_result
+      when: ntpd_status.stdout is defined and 'active' not in ntpd_status.stdout
+      changed_when: true
+
+    - name: Esperar sincronización inicial (si se acaba de iniciar)
+      ansible.builtin.pause:
+        seconds: 10
+      when: start_result.changed
+
+    # 1ra validación
+    - name: Obtener offset desde ntpq
+      # Usamos shell para permitir pipes. Busca la línea con '*' (sync peer)
+      ansible.builtin.shell: "ntpq -p | grep -E '^\\*' | awk '{print $9}'"
+      register: ntp_offset_raw
+      # CORRECCIÓN LÓGICA: Ejecutar si estaba activo O si lo acabamos de arrancar
+      when: >
+        ('active' in ntpd_status.stdout) or
+        (start_result.changed)
+      changed_when: false
+      failed_when: false
+
+    - name: Convertir offset a número (Milisegundos a Segundos)
+      ansible.builtin.set_fact:
+        # CORRECCIÓN DE UNIDADES: ntpq da ms, dividimos por 1000 para obtener segundos
+        # Si está vacío (sin sync), ponemos '9999' para marcarlo como problema
+        ntp_offset: "{{ (ntp_offset_raw.stdout | default('9999') | float) / 1000 }}"
+      when: ntp_offset_raw.stdout is defined and ntp_offset_raw.stdout | length > 0
+
+    - name: Establecer offset a error si no hay datos
+      ansible.builtin.set_fact:
+        ntp_offset: 9999
+        ntp_status: "❌ No Sincronizado (Sin Peer) ❌"
+      when: ntp_offset_raw.stdout is defined and ntp_offset_raw.stdout | length == 0
+
+    - name: Clasificar estado de sincronización
+      ansible.builtin.set_fact:
+        ntp_status: >-
+          {% set offset = ntp_offset | float %}
+          {% if offset == 9999 %}
+            ❌ No Sincronizado ❌
+          {% elif offset >= -0.1 and offset <= 0.1 %}
+            ✅ Excelente ✅
+          {% elif (offset > 0.1 and offset <= 1) or (offset < -0.1 and offset >= -1) %}
+            ⚠️ Aceptable ⚠️
+          {% else %}
+            ❌ Problema ❌
+          {% endif %}
+      when: ntp_offset is defined and ntp_offset != 9999
+
+    - name: Mostrar estado de sincronización
+      ansible.builtin.debug:
+        msg: "Offset en {{ inventory_hostname }}: {{ ntp_offset }} segundos → Estado: {{ ntp_status }}"
+      when: ntp_offset is defined
+
+    - name: Reiniciar xntpd si offset > 1 (Absoluto)
+      ansible.builtin.shell: stopsrc -s xntpd && sleep 2 && startsrc -s xntpd
+      when:
+        - ntp_offset is defined
+        # CORRECCIÓN: abs() para detectar negativos y umbral de 1 segundo
+        - ntp_offset | float | abs > 1
+      changed_when: true
+
+    - name: Esperar 30 segundos tras reinicio
+      ansible.builtin.pause:
+        seconds: 30
+      when:
+        - ntp_offset is defined
+        - ntp_offset | float | abs > 1
+
+    # 2da validación (Post-Remediación)
+    - name: Obtener offset desde ntpq (2da vuelta)
+      ansible.builtin.shell: "ntpq -p | grep -E '^\\*' | awk '{print $9}'"
+      register: ntp_offset_raw_2
+      when:
+        - ntp_offset is defined
+        - ntp_offset | float | abs > 1
+      changed_when: false
+
+    - name: Convertir offset 2 a número
+      ansible.builtin.set_fact:
+        ntp_offset: "{{ (ntp_offset_raw_2.stdout | default('9999') | float) / 1000 }}"
+      when: ntp_offset_raw_2 is defined and ntp_offset_raw_2.stdout | length > 0
+
+    - name: Clasificar estado final
+      ansible.builtin.set_fact:
+        ntp_status: >-
+          {% set offset = ntp_offset | float %}
+          {% if offset == 9999 %}
+             ❌ No Sincronizado ❌
+          {% elif offset >= -0.1 and offset <= 0.1 %}
+            ✅ Excelente ✅
+          {% elif (offset > 0.1 and offset <= 1) or (offset < -0.1 and offset >= -1) %}
+            ⚠️ Aceptable ⚠️
+          {% else %}
+            ❌ Problema ❌
+          {% endif %}
+      when: ntp_offset_raw_2 is defined
+
+    - name: Guardar resultados del host
+      ansible.builtin.set_fact:
+        resultados: |
+          === {{ inventory_hostname }} ===
+          Offset: {{ ntp_offset | default('N/A') }} segundos - Estado: {{ ntp_status | default('Sin datos') }}
+
+  rescue:
+    - name: Guardar mensaje de error
+      ansible.builtin.set_fact:
+        resultados: |
+          === {{ inventory_hostname }} ===
+          Estado: ❌ Servidor no alcanzado o Error Lógico ❌
+
+# --------------- AIX Sin Remediación ---------------
+- name: AIX Sin Remediación
+  when: "'aixnoremedy' in group_names"
+  block:
+    - name: Verificar si xntpd está activo
+      ansible.builtin.shell: lssrc -s xntpd | grep active || echo inactive
+      register: ntpd_status
+      changed_when: false
+      failed_when: false
+
+    - name: Obtener offset desde ntpq
+      ansible.builtin.shell: "ntpq -p | grep -E '^\\*' | awk '{print $9}'"
+      register: ntp_offset_raw
+      when: ntpd_status.stdout is defined and 'active' in ntpd_status.stdout
+      changed_when: false
+
+    - name: Convertir offset a número (Milisegundos a Segundos)
+      ansible.builtin.set_fact:
+        ntp_offset: "{{ (ntp_offset_raw.stdout | default('9999') | float) / 1000 }}"
+      when: ntp_offset_raw.stdout is defined and ntp_offset_raw.stdout | length > 0
+
+    - name: Establecer offset a error si no hay datos
+      ansible.builtin.set_fact:
+        ntp_offset: 9999
+        ntp_status: "❌ No Sincronizado (Sin Peer) ❌"
+      when: ntp_offset_raw.stdout is defined and ntp_offset_raw.stdout | length == 0
+
+    - name: Clasificar estado de sincronización
+      ansible.builtin.set_fact:
+        ntp_status: >-
+          {% set offset = ntp_offset | float %}
+          {% if offset == 9999 %}
+            ❌ No Sincronizado ❌
+          {% elif offset >= -0.1 and offset <= 0.1 %}
+            ✅ Excelente ✅
+          {% elif (offset > 0.1 and offset <= 1) or (offset < -0.1 and offset >= -1) %}
+            ⚠️ Aceptable ⚠️
+          {% else %}
+            ❌ Problema ❌
+          {% endif %}
+      when: ntp_offset is defined and ntp_offset != 9999
+
+    - name: Mostrar estado de sincronización
+      ansible.builtin.debug:
+        msg: "Offset en {{ inventory_hostname }}: {{ ntp_offset }} segundos → Estado: {{ ntp_status }}"
+      when: ntp_offset is defined
+
+    - name: Guardar resultados del host
+      ansible.builtin.set_fact:
+        resultados: |
+          === {{ inventory_hostname }} ===
+          Offset: {{ ntp_offset | default('N/A') }} segundos - Estado: {{ ntp_status | default('Sin datos') }}
+
+  rescue:
+    - name: Guardar mensaje de error
+      ansible.builtin.set_fact:
+        resultados: |
+          === {{ inventory_hostname }} ===
+          Estado: ❌ Servidor no alcanzado ❌
